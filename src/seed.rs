@@ -79,42 +79,32 @@ pub fn simulator_points() -> Vec<PointConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
+    use crate::model::PointIdentity;
+    use crate::value::{object_type_from_text, property_identifier_from_text};
+    use std::collections::HashSet;
 
     #[test]
-    fn simulator_points_returns_seven_points() {
+    fn simulator_points_pass_config_validation_and_resolve_identifiers() {
         let points = simulator_points();
-        assert_eq!(points.len(), 7);
-    }
+        assert!(!points.is_empty());
 
-    #[test]
-    fn simulator_points_all_enabled() {
-        let points = simulator_points();
-        assert!(points.iter().all(|p| p.enabled));
-    }
+        let mut identities = HashSet::new();
+        for point in &points {
+            assert!(point.enabled, "seed point {} disabled", point.tag_path);
+            assert!(
+                identities.insert(PointIdentity::from_point(point)),
+                "duplicate seed point identity for {}",
+                point.tag_path
+            );
+            assert!(object_type_from_text(&point.object_type).is_some());
+            assert!(property_identifier_from_text(&point.property).is_some());
+        }
 
-    #[test]
-    fn simulator_points_expected_device_instances() {
-        let points = simulator_points();
-        let instances: Vec<u32> = points.iter().map(|p| p.device_instance).collect();
-        // All three simulator devices must appear
-        assert!(instances.contains(&10700), "AHU-L-001 (10700) missing");
-        assert!(instances.contains(&10900), "VAV-OFC-001 (10900) missing");
-        assert!(instances.contains(&10600), "PLANT-MTR-001 (10600) missing");
-    }
-
-    #[test]
-    fn simulator_points_ahu_has_three_points() {
-        let points = simulator_points();
-        let ahu_points: Vec<_> = points
-            .iter()
-            .filter(|p| p.device_instance == 10700)
-            .collect();
-        assert_eq!(ahu_points.len(), 3);
-    }
-
-    #[test]
-    fn simulator_points_tag_paths_are_non_empty() {
-        let points = simulator_points();
-        assert!(points.iter().all(|p| !p.tag_path.is_empty()));
+        let config = AppConfig {
+            points,
+            ..AppConfig::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
     }
 }

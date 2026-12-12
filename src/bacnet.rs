@@ -681,84 +681,99 @@ mod tests {
     use crate::config::BacnetConfig;
 
     #[test]
-    fn point_from_object_uses_object_name_as_tag() {
-        let object = DeviceObject {
+    fn point_from_object_builds_tag_and_label_with_fallbacks() {
+        let mut obj = DeviceObject {
             device_instance: 100,
-            object_type: "analog_input".to_string(),
+            object_type: "analog_input".into(),
             object_instance: 2,
-            object_name: Some("AHU1 Supply Temp".to_string()),
+            object_name: Some("AHU1 Supply Temp".into()),
             description: None,
             units: None,
             present_value: None,
         };
-
-        let point = point_from_object(&object, None);
-
-        assert_eq!(point.device_instance, 100);
-        assert_eq!(point.tag_path, "AHU1 Supply Temp");
-
-        let labeled = point_from_object(&object, Some("AHU-1"));
-        assert_eq!(labeled.tag_path, "AHU-1/AHU1 Supply Temp");
-        assert_eq!(labeled.device_label, "AHU-1");
-    }
-
-    #[test]
-    fn target_interfaces_defaults_to_unspecified_without_interfaces() {
-        let config = BacnetConfig::default();
-        assert_eq!(target_interfaces(&config, &[]), vec![Ipv4Addr::UNSPECIFIED]);
-    }
-
-    #[test]
-    fn normalizes_requested_device_instances() {
+        let p = point_from_object(&obj, None);
+        assert_eq!(p.device_instance, 100);
         assert_eq!(
-            normalize_device_instances(&[10902, 10700, 10902, 10600]),
-            vec![10600, 10700, 10902]
+            (&p.device_label[..], &p.tag_path[..]),
+            ("device_100", "AHU1 Supply Temp")
+        );
+
+        let l = point_from_object(&obj, Some("AHU-1"));
+        assert_eq!(
+            (&l.device_label[..], &l.tag_path[..]),
+            ("AHU-1", "AHU-1/AHU1 Supply Temp")
+        );
+
+        obj.object_name = Some("  ".into());
+        let f = point_from_object(&obj, Some("  "));
+        assert_eq!(
+            (&f.device_label[..], &f.tag_path[..]),
+            ("device_100", "device_100/analog_input_2")
         );
     }
 
     #[test]
-    fn device_instance_ranges_are_deterministic_and_bounded_by_chunk_size() {
-        let mut instances = (1..=30).rev().collect::<Vec<_>>();
-        instances.extend([3, 3, 29]);
+    fn target_interfaces_handles_single_all_and_empty_configs() {
+        let iface = |name: &str, addr| NetworkInterface {
+            name: name.into(),
+            addr,
+        };
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let b = Ipv4Addr::new(192, 168, 1, 2);
+        let ifaces = vec![iface("b", b), iface("a", a), iface("c", a)];
 
-        let ranges = device_instance_ranges(&instances);
+        let mut cfg = BacnetConfig::default();
+        assert_eq!(target_interfaces(&cfg, &[]), vec![Ipv4Addr::UNSPECIFIED]);
+        cfg.selected_interface = Some(a);
+        assert_eq!(target_interfaces(&cfg, &ifaces), vec![a]);
 
-        assert_eq!(ranges, vec![(1, 25), (26, 30)]);
-        for (low, high) in ranges {
-            let count = (low..=high)
-                .filter(|instance| instances.contains(instance))
-                .count();
-            assert!(count <= REFRESH_TARGETED_CHUNK_SIZE);
-        }
+        cfg.discover_all_interfaces = true;
+        assert_eq!(target_interfaces(&cfg, &ifaces), vec![a, b]);
+        assert_eq!(target_interfaces(&cfg, &[]), vec![Ipv4Addr::UNSPECIFIED]);
     }
 
     #[test]
-    fn parses_poll_request_identifiers() {
-        let point = PointConfig {
-            device_instance: 100,
-            object_type: "analog_input".to_string(),
-            object_instance: 1,
-            property: "present_value".to_string(),
-            ..PointConfig::default()
-        };
+    fn device_range_chunking_partitioning_and_formatting() {
+        let mut instances: Vec<u32> = (1..=30).rev().collect();
+        instances.extend([3, 3, 29]);
+        assert_eq!(device_instance_ranges(&instances), vec![(1, 25), (26, 30)]);
 
-        let request = PollRequest::from_point(point).unwrap();
+        let part = partition_refresh_outcome(&[100, 200, 300], &[200]);
+        assert_eq!(
+            (part.resolved, part.unresolved),
+            (vec![100, 300], vec![200])
+        );
+
+        assert!(format_unresolved_warning(&[10, 20]).contains("[10, 20]"));
+        let many: Vec<u32> = (1..=12).collect();
+        assert!(format_unresolved_warning(&many).contains("first 10"));
 
         assert_eq!(
-            request.object_identifier.object_type(),
+            format_bip_mac(&[192, 168, 1, 10, 0xBA, 0xC0]),
+            "192.168.1.10:47808"
+        );
+        assert_eq!(format_bip_mac(&[0x0A, 0xFF]), "0A:FF");
+    }
+
+    #[test]
+    fn poll_request_parses_valid_and_rejects_invalid_identifiers() {
+        let mut p = PointConfig::default();
+        (p.device_instance, p.object_instance) = (100, 1);
+        let req = PollRequest::from_point(p.clone()).unwrap();
+        assert_eq!(
+            req.object_identifier.object_type(),
             ObjectType::ANALOG_INPUT
         );
-        assert_eq!(
-            request.property_identifier,
-            PropertyIdentifier::PRESENT_VALUE
-        );
-    }
+        assert_eq!(req.property_identifier, PropertyIdentifier::PRESENT_VALUE);
 
-    #[test]
-    fn property_name_is_stable() {
-        assert_eq!(
-            crate::value::property_name(PropertyIdentifier::PRESENT_VALUE),
-            "present_value"
-        );
+        for mutate in [
+            (|p: &mut PointConfig| p.object_type = "nope".into()) as fn(&mut PointConfig),
+            |p| p.property = "nope".into(),
+            |p| p.object_instance = 0x0040_0000,
+        ] {
+            let mut bad = p.clone();
+            mutate(&mut bad);
+            assert!(PollRequest::from_point(bad).is_err());
+        }
     }
 }

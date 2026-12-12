@@ -991,26 +991,49 @@ mod tests {
         }
     }
 
+    fn outcome_with(samples_for: &[u32], failures_for: &[u32]) -> PollOutcome {
+        PollOutcome {
+            samples: samples_for
+                .iter()
+                .map(|&device_instance| PointSample {
+                    point: point_on_device(device_instance, true),
+                    topic: "t".into(),
+                    value: crate::model::TelemetryValue::Number(1.0),
+                    timestamp_ms: 0,
+                })
+                .collect(),
+            failures: failures_for
+                .iter()
+                .map(|&device_instance| PointFailure {
+                    point: point_on_device(device_instance, true),
+                    error: "timeout".into(),
+                })
+                .collect(),
+            warnings: Vec::new(),
+        }
+    }
+
     #[test]
-    fn unresolved_devices_mark_points_stale_and_emit_failures() {
+    fn unresolved_devices_mark_enabled_points_stale_and_skip_when_resolved() {
         let (sender, receiver) = unbounded();
         let points = vec![
             point_on_device(100, true),
             point_on_device(200, true),
             point_on_device(100, false),
         ];
-        let unresolved = HashSet::from([100]);
         let mut statuses = HashMap::new();
 
-        record_unresolved_failures(&sender, &points, &unresolved, &mut statuses);
+        record_unresolved_failures(&sender, &points, &HashSet::new(), &mut statuses);
+        assert!(statuses.is_empty());
+        assert!(receiver.try_recv().is_err());
 
+        record_unresolved_failures(&sender, &points, &HashSet::from([100]), &mut statuses);
         assert_eq!(statuses.len(), 1);
         let status = statuses.values().next().unwrap();
         assert!(status.stale);
         assert!(status.last_error.as_deref().unwrap().contains("100"));
 
-        let event = receiver.try_recv().unwrap();
-        match event {
+        match receiver.try_recv().unwrap() {
             WorkerEvent::Failures(failures) => {
                 assert_eq!(failures.len(), 1);
                 assert_eq!(failures[0].point.device_instance, 100);
@@ -1020,19 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn fully_resolved_devices_emit_nothing() {
-        let (sender, receiver) = unbounded();
-        let points = vec![point_on_device(100, true)];
-        let mut statuses = HashMap::new();
-
-        record_unresolved_failures(&sender, &points, &HashSet::new(), &mut statuses);
-
-        assert!(statuses.is_empty());
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[test]
-    fn refresh_state_adds_and_removes_unresolved_devices_and_clears_backoff() {
+    fn refresh_state_updates_unresolved_backoffs_and_emits_events() {
         let mut unresolved = HashSet::from([100, 200]);
         let now = Instant::now();
         let mut backoffs = HashMap::from([
@@ -1057,68 +1068,47 @@ mod tests {
         };
 
         let change = apply_refresh_state(&mut unresolved, &mut backoffs, &refresh);
-
         assert_eq!(change.newly_resolved, vec![100]);
         assert_eq!(change.newly_unresolved, HashSet::from([400]));
         assert_eq!(unresolved, HashSet::from([200, 400]));
-        assert!(!backoffs.contains_key(&100));
-        assert!(!backoffs.contains_key(&300));
-    }
+        assert!(!backoffs.contains_key(&100) && !backoffs.contains_key(&300));
 
-    fn outcome_with(samples_for: &[u32], failures_for: &[u32]) -> PollOutcome {
-        PollOutcome {
-            samples: samples_for
-                .iter()
-                .map(|&device_instance| PointSample {
-                    point: point_on_device(device_instance, true),
-                    topic: "t".to_string(),
-                    value: crate::model::TelemetryValue::Number(1.0),
-                    timestamp_ms: 0,
-                })
-                .collect(),
-            failures: failures_for
-                .iter()
-                .map(|&device_instance| PointFailure {
-                    point: point_on_device(device_instance, true),
-                    error: "timeout".to_string(),
-                })
-                .collect(),
-            warnings: Vec::new(),
-        }
+        let (sender, receiver) = unbounded();
+        let points = vec![point_on_device(400, true)];
+        let mut statuses = HashMap::new();
+        emit_refresh_state_change(&sender, &points, "keepalive", change, &mut statuses);
+
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Info, m) if m.contains("resolved"))));
+        assert!(events.iter().any(
+            |e| matches!(e, WorkerEvent::Log(LogLevel::Warning, m) if m.contains("unresolved"))
+        ));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::Failures(f) if f.len() == 1)));
+        assert!(statuses.values().next().unwrap().stale);
     }
 
     #[test]
-    fn failing_device_backs_off_exponentially_up_to_cap() {
+    fn device_backoff_escalates_recovers_on_partial_success_and_ignores_cancelled() {
         let mut backoffs = HashMap::new();
-        let polled = HashSet::from([100]);
+        let polled = HashSet::from([100, 200]);
         let now = Instant::now();
         let max = Duration::from_secs(30);
 
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
-        assert_eq!(backoffs[&100].delay, Duration::from_secs(10));
-        assert_eq!(backoffs[&100].until, now + Duration::from_secs(10));
+        for expected_secs in [10, 20, 30, 30] {
+            update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
+            assert_eq!(backoffs[&100].delay, Duration::from_secs(expected_secs));
+            assert_eq!(
+                backoffs[&100].until,
+                now + Duration::from_secs(expected_secs)
+            );
+            assert!(!backoffs.contains_key(&200));
+        }
 
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
-        assert_eq!(backoffs[&100].delay, Duration::from_secs(20));
-
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
-        assert_eq!(backoffs[&100].delay, Duration::from_secs(30));
-
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
-        assert_eq!(backoffs[&100].delay, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn successful_sample_clears_backoff_even_with_partial_failures() {
-        let mut backoffs = HashMap::new();
-        let polled = HashSet::from([100]);
-        let now = Instant::now();
-        let max = Duration::from_secs(300);
-
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[], &[100]), now, max);
-        assert!(backoffs.contains_key(&100));
-
-        // One good sample means the device is alive, even if other points failed.
+        // One good sample clears backoff even when other points on the device failed.
         let messages = update_device_backoffs(
             &mut backoffs,
             &polled,
@@ -1127,39 +1117,23 @@ mod tests {
             max,
         );
         assert!(backoffs.is_empty());
-        assert!(messages
-            .iter()
-            .any(|(_, message)| message.contains("responding again")));
+        assert!(messages.iter().any(|(_, m)| m.contains("responding again")));
     }
 
     #[test]
-    fn cancelled_cycle_leaves_unreached_devices_untouched() {
-        let mut backoffs = HashMap::new();
-        let polled = HashSet::from([100, 200]);
-        let now = Instant::now();
-        let max = Duration::from_secs(300);
-
-        // Device 200 was polled but produced neither a sample nor a failure.
-        update_device_backoffs(&mut backoffs, &polled, &outcome_with(&[100], &[]), now, max);
-        assert!(!backoffs.contains_key(&200));
-    }
-
-    #[test]
-    fn run_async_reports_panics_instead_of_dying_silently() {
+    fn run_async_reports_panics_and_formats_payload_types() {
         let (sender, receiver) = unbounded();
-
-        let completed = run_async(sender, async {
+        assert!(!run_async(sender, async {
             panic!("boom");
-        });
+        }));
 
-        assert!(!completed);
-        let events = receiver.try_iter().collect::<Vec<_>>();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            WorkerEvent::Log(LogLevel::Error, message) if message.contains("boom")
-        )));
+        let events: Vec<_> = receiver.try_iter().collect();
         assert!(events
             .iter()
-            .any(|event| matches!(event, WorkerEvent::Finished(_))));
+            .any(|e| matches!(e, WorkerEvent::Log(LogLevel::Error, m) if m.contains("boom"))));
+        assert!(events.iter().any(|e| matches!(e, WorkerEvent::Finished(_))));
+
+        assert_eq!(panic_message(&String::from("owned")), "owned");
+        assert_eq!(panic_message(&42u32), "unknown panic");
     }
 }
