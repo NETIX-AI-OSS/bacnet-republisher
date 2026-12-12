@@ -387,111 +387,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publishes_json_scalars_with_retain_flag() {
+    async fn publishes_json_scalars_and_tracks_failures() {
         let mut publisher = FakePublisher::default();
         let config = MqttConfig {
             retain: true,
-            ..MqttConfig::default()
+            ..Default::default()
         };
         let sample = PointSample {
             point: PointConfig::default(),
             value: TelemetryValue::Number(22.5),
-            topic: "Netix/Site/AHU1/Temp".to_string(),
+            topic: "Netix/Site/AHU1/Temp".into(),
             timestamp_ms: 1,
         };
 
-        let stats = publish_samples(&mut publisher, &config, &[sample]).await;
-
-        assert_eq!(stats.queued, 1);
-        assert_eq!(stats.published, 1);
+        let ok = publish_samples(&mut publisher, &config, std::slice::from_ref(&sample)).await;
+        assert_eq!((ok.queued, ok.published, ok.failed), (1, 1, 0));
         assert_eq!(publisher.calls[0].0, "Netix/Site/AHU1/Temp");
-        assert_eq!(publisher.calls[0].1, b"22.5");
-        assert!(publisher.calls[0].2);
+        assert_eq!(
+            (publisher.calls[0].1.as_slice(), publisher.calls[0].2),
+            (&b"22.5"[..], true)
+        );
+
+        let mut failing = FakePublisher {
+            calls: Vec::new(),
+            fail: true,
+        };
+        let err = publish_samples(&mut failing, &MqttConfig::default(), &[sample]).await;
+        assert_eq!((err.queued, err.published, err.failed), (1, 0, 1));
+        assert!(err
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("publish failed"));
     }
 
     #[tokio::test]
-    async fn health_payload_reports_degraded_state() {
+    async fn health_payload_reports_ok_and_degraded_states() {
         let mut publisher = FakePublisher::default();
-        let config = MqttConfig::default();
+        let cfg = MqttConfig::default();
+        let mut snap = HealthSnapshot {
+            published: 3,
+            failed_reads: 0,
+            failed_publishes: 0,
+            stale_points: 0,
+            reconnects: 0,
+            last_error: None,
+        };
+        publish_health(&mut publisher, &cfg, snap.clone())
+            .await
+            .unwrap();
+        let ok: serde_json::Value = serde_json::from_slice(&publisher.calls[0].1).unwrap();
+        assert_eq!(ok["status"], "ok");
 
-        publish_health(
-            &mut publisher,
-            &config,
-            HealthSnapshot {
-                published: 1,
-                failed_reads: 2,
-                failed_publishes: 3,
-                stale_points: 4,
-                reconnects: 5,
-                last_error: Some("network".to_string()),
-            },
-        )
-        .await
-        .unwrap();
-
-        let payload: serde_json::Value = serde_json::from_slice(&publisher.calls[0].1).unwrap();
-        assert_eq!(payload["status"], "degraded");
-        assert_eq!(payload["published"], 1);
-        assert_eq!(payload["stale_points"], 4);
-        assert_eq!(payload["reconnects"], 5);
+        (snap.published, snap.failed_reads, snap.failed_publishes) = (1, 2, 3);
+        (snap.stale_points, snap.reconnects, snap.last_error) = (4, 5, Some("network".into()));
+        publish_health(&mut publisher, &cfg, snap).await.unwrap();
+        let deg: serde_json::Value = serde_json::from_slice(&publisher.calls[1].1).unwrap();
+        assert_eq!(deg["status"], "degraded");
+        assert_eq!(
+            (
+                deg["published"].as_u64(),
+                deg["stale_points"].as_u64(),
+                deg["reconnects"].as_u64()
+            ),
+            (Some(1), Some(4), Some(5))
+        );
     }
 
     #[test]
-    fn reconnect_backoff_caps_and_resets() {
+    fn backoff_and_connection_state_transitions() {
         let mut backoff = ReconnectBackoff::default();
-
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
         assert_eq!(backoff.next_delay(), Duration::from_secs(2));
         for _ in 0..10 {
             backoff.next_delay();
         }
         assert_eq!(backoff.next_delay(), Duration::from_secs(30));
-
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
-    }
 
-    #[test]
-    fn connack_clears_previous_connection_error() {
         let state = ConnectionState::default();
-        state.connected.store(true, Ordering::Relaxed);
-
-        state.record_error("network closed");
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
+        state.record_error("initial failure");
+        assert_eq!(state.reconnects.load(Ordering::Relaxed), 0);
         assert_eq!(
             state.last_error.lock().unwrap().as_deref(),
-            Some("network closed")
+            Some("initial failure")
         );
 
         state.record_connack();
-
         assert!(state.connected.load(Ordering::Relaxed));
-        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
         assert_eq!(*state.last_error.lock().unwrap(), None);
+
+        state.record_error("network closed");
+        assert!(!state.connected.load(Ordering::Relaxed));
+        assert_eq!(state.reconnects.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn failed_publish_updates_counters() {
-        let mut publisher = FakePublisher {
-            fail: true,
-            ..FakePublisher::default()
-        };
-        let sample = PointSample {
-            point: PointConfig::default(),
-            value: TelemetryValue::Text("active".to_string()),
-            topic: "Netix/Site/AHU1/mode".to_string(),
-            timestamp_ms: 1,
-        };
+    #[test]
+    fn transport_and_publisher_setup_validate_tls_and_runtime() {
+        let mut tcp = MqttConfig::default();
+        assert!(build_transport(&tcp).is_ok());
+        tcp.use_tls = false;
+        assert!(build_transport(&tcp).is_ok());
 
-        let stats = publish_samples(&mut publisher, &MqttConfig::default(), &[sample]).await;
+        let temp = tempfile::tempdir().unwrap();
+        let empty = temp.path().join("empty.pem");
+        fs::write(&empty, b"not a pem").unwrap();
+        let empty_str = empty.to_string_lossy().into_owned();
 
-        assert_eq!(stats.queued, 1);
-        assert_eq!(stats.published, 0);
-        assert_eq!(stats.failed, 1);
-        assert!(stats
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("publish failed"));
+        let mut bad = MqttConfig {
+            ca_cert_path: Some(empty_str.clone()),
+            ..Default::default()
+        };
+        assert!(build_transport(&bad).is_err());
+
+        bad.ca_cert_path = None;
+        bad.client_cert_path = Some(empty_str.clone());
+        bad.client_key_path = Some(empty_str);
+        assert!(build_transport(&bad).is_err());
+
+        assert!(RumqttPublisher::new(&tcp).is_err());
+        tcp.keep_alive_secs = u64::from(u16::MAX) + 1;
+        assert!(RumqttPublisher::new(&tcp).is_err());
     }
 }

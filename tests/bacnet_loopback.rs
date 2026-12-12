@@ -1,6 +1,7 @@
 use bacnet_client::client::BACnetClient;
 use bacnet_encoding::apdu::{
-    self, encode_apdu, Apdu, ComplexAck, UnconfirmedRequest as UnconfirmedRequestPdu,
+    self, encode_apdu, Apdu, ComplexAck, ConfirmedRequest,
+    UnconfirmedRequest as UnconfirmedRequestPdu,
 };
 use bacnet_network::layer::{NetworkLayer, ReceivedApdu};
 use bacnet_republisher::bacnet::{
@@ -21,65 +22,176 @@ use bacnet_types::enums::{
 use bacnet_types::primitives::ObjectIdentifier;
 use bytes::{Bytes, BytesMut};
 use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicBool;
+use tokio::sync::mpsc::Receiver;
 use tokio::time::{sleep, timeout, Duration};
 
 const DEVICE_INSTANCE: u32 = 5678;
 
+struct MockServer {
+    net: NetworkLayer<BipTransport>,
+    rx: Receiver<ReceivedApdu>,
+}
+
+impl MockServer {
+    async fn start_pair(apdu_timeout_ms: u64) -> (BACnetClient<BipTransport>, Self) {
+        let client = BACnetClient::bip_builder()
+            .interface(Ipv4Addr::LOCALHOST)
+            .port(0)
+            .apdu_timeout_ms(apdu_timeout_ms)
+            .build()
+            .await
+            .unwrap();
+        let mut net = NetworkLayer::new(BipTransport::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+            Ipv4Addr::BROADCAST,
+        ));
+        let rx = net.start().await.unwrap();
+        let mut server = Self { net, rx };
+        server.send_i_am(client.local_mac(), DEVICE_INSTANCE).await;
+        timeout(Duration::from_millis(500), async {
+            while client.get_device(DEVICE_INSTANCE).await.is_none() {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("client should cache I-Am device");
+        (client, server)
+    }
+
+    async fn send_pdu(&mut self, dest: &[u8], pdu: Apdu) {
+        let mut buf = BytesMut::new();
+        encode_apdu(&mut buf, &pdu).unwrap();
+        self.net
+            .send_apdu(&buf, dest, false, NetworkPriority::NORMAL)
+            .await
+            .unwrap();
+    }
+
+    async fn send_i_am(&mut self, dest: &[u8], instance: u32) {
+        let mut body = BytesMut::new();
+        IAmRequest {
+            object_identifier: ObjectIdentifier::new(ObjectType::DEVICE, instance).unwrap(),
+            max_apdu_length: 1476,
+            segmentation_supported: Segmentation::NONE,
+            vendor_id: 42,
+        }
+        .encode(&mut body);
+        self.send_pdu(
+            dest,
+            Apdu::UnconfirmedRequest(UnconfirmedRequestPdu {
+                service_choice: UnconfirmedServiceChoice::I_AM,
+                service_request: Bytes::from(body.to_vec()),
+            }),
+        )
+        .await;
+    }
+
+    async fn recv_confirmed(&mut self) -> (Vec<u8>, ConfirmedRequest) {
+        let received = timeout(Duration::from_secs(2), self.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Apdu::ConfirmedRequest(req) = apdu::decode_apdu(received.apdu).unwrap() else {
+            panic!("expected confirmed request");
+        };
+        (received.source_mac.to_vec(), req)
+    }
+
+    async fn send_ack(
+        &mut self,
+        dest: &[u8],
+        invoke_id: u8,
+        choice: ConfirmedServiceChoice,
+        body: BytesMut,
+    ) {
+        self.send_pdu(
+            dest,
+            Apdu::ComplexAck(ComplexAck {
+                segmented: false,
+                more_follows: false,
+                invoke_id,
+                sequence_number: None,
+                proposed_window_size: None,
+                service_choice: choice,
+                service_ack: Bytes::from(body.to_vec()),
+            }),
+        )
+        .await;
+    }
+
+    async fn send_rp_ack(&mut self, dest: &[u8], id: u8, req: ReadPropertyRequest, value: Vec<u8>) {
+        let mut body = BytesMut::new();
+        ReadPropertyACK {
+            object_identifier: req.object_identifier,
+            property_identifier: req.property_identifier,
+            property_array_index: req.property_array_index,
+            property_value: value,
+        }
+        .encode(&mut body);
+        self.send_ack(dest, id, ConfirmedServiceChoice::READ_PROPERTY, body)
+            .await;
+    }
+
+    async fn send_rpm_ack(&mut self, dest: &[u8], id: u8) {
+        let mut body = BytesMut::new();
+        ReadPropertyMultipleACK {
+            list_of_read_access_results: vec![ReadAccessResult {
+                object_identifier: ObjectIdentifier::new(ObjectType::ANALOG_INPUT, 1).unwrap(),
+                list_of_results: vec![ReadResultElement {
+                    property_identifier: PropertyIdentifier::PRESENT_VALUE,
+                    property_array_index: None,
+                    property_value: Some(real(72.0)),
+                    error: None,
+                }],
+            }],
+        }
+        .encode(&mut body);
+        self.send_ack(
+            dest,
+            id,
+            ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE,
+            body,
+        )
+        .await;
+    }
+
+    async fn stop(mut self) {
+        self.net.stop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn collects_discovered_device_from_iam() {
-    let (mut client, mut server_net, _server_rx) = start_pair(500).await;
-
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
+    let (mut client, server) = MockServer::start_pair(500).await;
 
     let devices = collect_discovered_devices(&client).await;
-
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].instance, DEVICE_INSTANCE);
     assert_eq!(devices[0].vendor_id, 42);
 
-    server_net.stop().await.unwrap();
+    server.stop().await;
     client.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn scans_object_metadata_best_effort() {
-    let (mut client, mut server_net, mut server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
-
-    let server = tokio::spawn(async move {
+    let (mut client, mut server) = MockServer::start_pair(500).await;
+    let task = tokio::spawn(async move {
         for _ in 0..6 {
-            let received = timeout(Duration::from_secs(2), server_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let Apdu::ConfirmedRequest(request) = apdu::decode_apdu(received.apdu.clone()).unwrap()
-            else {
-                panic!("expected confirmed request");
-            };
-            assert_eq!(
-                request.service_choice,
-                ConfirmedServiceChoice::READ_PROPERTY
-            );
-            let rp = ReadPropertyRequest::decode(&request.service_request).unwrap();
+            let (mac, req) = server.recv_confirmed().await;
+            assert_eq!(req.service_choice, ConfirmedServiceChoice::READ_PROPERTY);
+            let rp = ReadPropertyRequest::decode(&req.service_request).unwrap();
             let value = read_property_value(&rp);
-            send_read_property_ack(
-                &mut server_net,
-                &received.source_mac,
-                request.invoke_id,
-                rp,
-                value,
-            )
-            .await;
+            server.send_rp_ack(&mac, req.invoke_id, rp, value).await;
         }
-        server_net.stop().await.unwrap();
+        server.stop().await;
     });
 
     let objects = scan_device_objects_with_client(&client, DEVICE_INSTANCE, 8)
         .await
         .unwrap();
-
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].object_type, "analog_input");
     assert_eq!(objects[0].object_instance, 1);
@@ -91,236 +203,90 @@ async fn scans_object_metadata_best_effort() {
     assert_eq!(objects[0].units.as_deref(), Some("62"));
     assert_eq!(objects[0].present_value, Some(TelemetryValue::Number(72.0)));
 
-    server.await.unwrap();
+    task.await.unwrap();
     client.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn polls_present_value_with_rpm() {
-    let (mut client, mut server_net, mut server_rx) = start_pair(500).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
-
-    let server = tokio::spawn(async move {
-        let received = timeout(Duration::from_secs(2), server_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let Apdu::ConfirmedRequest(request) = apdu::decode_apdu(received.apdu.clone()).unwrap()
-        else {
-            panic!("expected confirmed request");
-        };
+async fn polls_present_value_with_rpm_skips_disabled_and_honors_cancel() {
+    let (mut client, mut server) = MockServer::start_pair(500).await;
+    let task = tokio::spawn(async move {
+        let (mac, req) = server.recv_confirmed().await;
         assert_eq!(
-            request.service_choice,
+            req.service_choice,
             ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE
         );
-        let rpm = ReadPropertyMultipleRequest::decode(&request.service_request).unwrap();
+        let rpm = ReadPropertyMultipleRequest::decode(&req.service_request).unwrap();
         assert_eq!(rpm.list_of_read_access_specs.len(), 1);
-        send_rpm_ack(&mut server_net, &received.source_mac, request.invoke_id).await;
-        server_net.stop().await.unwrap();
+        server.send_rpm_ack(&mac, req.invoke_id).await;
+        server.stop().await;
     });
 
-    let outcome =
-        poll_points_once_with_client(&client, &MqttConfig::default(), &[sample_point()], 4, None)
-            .await
-            .unwrap();
+    let mut disabled = sample_point();
+    disabled.enabled = false;
+    let mut invalid = sample_point();
+    invalid.object_type = "unknown_type".into();
+    let points = [sample_point(), disabled, invalid];
 
-    assert_eq!(outcome.failures.len(), 0);
-    assert_eq!(outcome.warnings.len(), 0);
+    let outcome = poll_points_once_with_client(&client, &MqttConfig::default(), &points, 4, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failures.len(), 1);
+    assert!(outcome.warnings.is_empty());
     assert_eq!(outcome.samples.len(), 1);
     assert_eq!(outcome.samples[0].value, TelemetryValue::Number(72.0));
 
-    server.await.unwrap();
+    let cancelled = AtomicBool::new(true);
+    let skipped = poll_points_once_with_client(
+        &client,
+        &MqttConfig::default(),
+        &[sample_point()],
+        4,
+        Some(&cancelled),
+    )
+    .await
+    .unwrap();
+    assert!(skipped.samples.is_empty() && skipped.failures.is_empty());
+
+    task.await.unwrap();
     client.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn falls_back_to_single_read_after_rpm_timeout() {
-    let (mut client, mut server_net, mut server_rx) = start_pair(150).await;
-    send_i_am(&mut server_net, client.local_mac(), DEVICE_INSTANCE).await;
-    sleep(Duration::from_millis(100)).await;
-
-    let server = tokio::spawn(async move {
-        let rpm = timeout(Duration::from_secs(2), server_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let Apdu::ConfirmedRequest(request) = apdu::decode_apdu(rpm.apdu.clone()).unwrap() else {
-            panic!("expected confirmed request");
-        };
+    let (mut client, mut server) = MockServer::start_pair(40).await;
+    let task = tokio::spawn(async move {
+        let (_, first) = server.recv_confirmed().await;
         assert_eq!(
-            request.service_choice,
+            first.service_choice,
             ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE
         );
-
         loop {
-            let read = timeout(Duration::from_secs(2), server_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let Apdu::ConfirmedRequest(request) = apdu::decode_apdu(read.apdu.clone()).unwrap()
-            else {
-                panic!("expected confirmed request");
-            };
-            if request.service_choice == ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE {
+            let (mac, req) = server.recv_confirmed().await;
+            if req.service_choice == ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE {
                 continue;
             }
-            assert_eq!(
-                request.service_choice,
-                ConfirmedServiceChoice::READ_PROPERTY
-            );
-            let rp = ReadPropertyRequest::decode(&request.service_request).unwrap();
-            send_read_property_ack(
-                &mut server_net,
-                &read.source_mac,
-                request.invoke_id,
-                rp,
-                real(72.0),
-            )
-            .await;
+            assert_eq!(req.service_choice, ConfirmedServiceChoice::READ_PROPERTY);
+            let rp = ReadPropertyRequest::decode(&req.service_request).unwrap();
+            server
+                .send_rp_ack(&mac, req.invoke_id, rp, real(72.0))
+                .await;
             break;
         }
-        server_net.stop().await.unwrap();
+        server.stop().await;
     });
 
     let outcome =
         poll_points_once_with_client(&client, &MqttConfig::default(), &[sample_point()], 4, None)
             .await
             .unwrap();
-
-    assert_eq!(outcome.failures.len(), 0);
+    assert!(outcome.failures.is_empty());
     assert_eq!(outcome.warnings.len(), 1);
     assert_eq!(outcome.samples.len(), 1);
     assert_eq!(outcome.samples[0].value, TelemetryValue::Number(72.0));
 
-    server.await.unwrap();
+    task.await.unwrap();
     client.stop().await.unwrap();
-}
-
-async fn start_pair(
-    apdu_timeout_ms: u64,
-) -> (
-    BACnetClient<BipTransport>,
-    NetworkLayer<BipTransport>,
-    tokio::sync::mpsc::Receiver<ReceivedApdu>,
-) {
-    let client = BACnetClient::bip_builder()
-        .interface(Ipv4Addr::LOCALHOST)
-        .port(0)
-        .apdu_timeout_ms(apdu_timeout_ms)
-        .build()
-        .await
-        .unwrap();
-
-    let transport = BipTransport::new(Ipv4Addr::LOCALHOST, 0, Ipv4Addr::BROADCAST);
-    let mut server_net = NetworkLayer::new(transport);
-    let server_rx = server_net.start().await.unwrap();
-
-    (client, server_net, server_rx)
-}
-
-async fn send_i_am(
-    server_net: &mut NetworkLayer<BipTransport>,
-    destination_mac: &[u8],
-    device_instance: u32,
-) {
-    let i_am = IAmRequest {
-        object_identifier: ObjectIdentifier::new(ObjectType::DEVICE, device_instance).unwrap(),
-        max_apdu_length: 1476,
-        segmentation_supported: Segmentation::NONE,
-        vendor_id: 42,
-    };
-    let mut service_buf = BytesMut::new();
-    i_am.encode(&mut service_buf);
-
-    let pdu = Apdu::UnconfirmedRequest(UnconfirmedRequestPdu {
-        service_choice: UnconfirmedServiceChoice::I_AM,
-        service_request: Bytes::from(service_buf.to_vec()),
-    });
-    let mut buf = BytesMut::new();
-    encode_apdu(&mut buf, &pdu).unwrap();
-
-    server_net
-        .send_apdu(&buf, destination_mac, false, NetworkPriority::NORMAL)
-        .await
-        .unwrap();
-}
-
-async fn send_read_property_ack(
-    server_net: &mut NetworkLayer<BipTransport>,
-    destination_mac: &[u8],
-    invoke_id: u8,
-    request: ReadPropertyRequest,
-    value: Vec<u8>,
-) {
-    let ack = ReadPropertyACK {
-        object_identifier: request.object_identifier,
-        property_identifier: request.property_identifier,
-        property_array_index: request.property_array_index,
-        property_value: value,
-    };
-    let mut ack_buf = BytesMut::new();
-    ack.encode(&mut ack_buf);
-    send_complex_ack(
-        server_net,
-        destination_mac,
-        invoke_id,
-        ConfirmedServiceChoice::READ_PROPERTY,
-        ack_buf,
-    )
-    .await;
-}
-
-async fn send_rpm_ack(
-    server_net: &mut NetworkLayer<BipTransport>,
-    destination_mac: &[u8],
-    invoke_id: u8,
-) {
-    let ack = ReadPropertyMultipleACK {
-        list_of_read_access_results: vec![ReadAccessResult {
-            object_identifier: ObjectIdentifier::new(ObjectType::ANALOG_INPUT, 1).unwrap(),
-            list_of_results: vec![ReadResultElement {
-                property_identifier: PropertyIdentifier::PRESENT_VALUE,
-                property_array_index: None,
-                property_value: Some(real(72.0)),
-                error: None,
-            }],
-        }],
-    };
-    let mut ack_buf = BytesMut::new();
-    ack.encode(&mut ack_buf);
-    send_complex_ack(
-        server_net,
-        destination_mac,
-        invoke_id,
-        ConfirmedServiceChoice::READ_PROPERTY_MULTIPLE,
-        ack_buf,
-    )
-    .await;
-}
-
-async fn send_complex_ack(
-    server_net: &mut NetworkLayer<BipTransport>,
-    destination_mac: &[u8],
-    invoke_id: u8,
-    service_choice: ConfirmedServiceChoice,
-    service_ack: BytesMut,
-) {
-    let pdu = Apdu::ComplexAck(ComplexAck {
-        segmented: false,
-        more_follows: false,
-        invoke_id,
-        sequence_number: None,
-        proposed_window_size: None,
-        service_choice,
-        service_ack: Bytes::from(service_ack.to_vec()),
-    });
-    let mut buf = BytesMut::new();
-    encode_apdu(&mut buf, &pdu).unwrap();
-    server_net
-        .send_apdu(&buf, destination_mac, false, NetworkPriority::NORMAL)
-        .await
-        .unwrap();
 }
 
 fn read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
@@ -329,7 +295,7 @@ fn read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
         request.property_identifier,
         request.property_array_index,
     ) {
-        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(0)) => unsigned(1),
+        (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(0)) => vec![0x21, 1],
         (ObjectType::DEVICE, PropertyIdentifier::OBJECT_LIST, Some(1)) => {
             object_id(ObjectType::ANALOG_INPUT, 1)
         }
@@ -339,7 +305,7 @@ fn read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
         (ObjectType::ANALOG_INPUT, PropertyIdentifier::DESCRIPTION, None) => {
             character_string("AHU supply temperature")
         }
-        (ObjectType::ANALOG_INPUT, PropertyIdentifier::UNITS, None) => enumerated(62),
+        (ObjectType::ANALOG_INPUT, PropertyIdentifier::UNITS, None) => vec![0x91, 62],
         (ObjectType::ANALOG_INPUT, PropertyIdentifier::PRESENT_VALUE, None) => real(72.0),
         other => panic!("unexpected read-property request: {other:?}"),
     }
@@ -348,20 +314,10 @@ fn read_property_value(request: &ReadPropertyRequest) -> Vec<u8> {
 fn sample_point() -> PointConfig {
     PointConfig {
         device_instance: DEVICE_INSTANCE,
-        device_label: "device_5678".to_string(),
-        object_type: "analog_input".to_string(),
+        device_label: "device_5678".into(),
         object_instance: 1,
-        property: "present_value".to_string(),
         ..PointConfig::default()
     }
-}
-
-fn unsigned(value: u8) -> Vec<u8> {
-    vec![0x21, value]
-}
-
-fn enumerated(value: u8) -> Vec<u8> {
-    vec![0x91, value]
 }
 
 fn real(value: f32) -> Vec<u8> {

@@ -98,53 +98,51 @@ mod tests {
     use crate::config::MqttConfig;
 
     #[test]
-    fn normalizes_abstract_subscription_prefix() {
+    fn generates_sanitized_topics_for_default_labeled_and_custom_paths() {
         assert_eq!(normalize_prefix("Netix/NC-9/#"), "Netix/NC-9");
         assert_eq!(normalize_prefix("/Netix//Site/"), "Netix/Site");
-    }
+        assert_eq!(sanitize_segment("  A/B#C+D\x07  "), "A_B_C_D");
 
-    #[test]
-    fn generates_topic_from_default_point_path() {
         let config = MqttConfig {
-            topic_prefix: "Netix/NC-9/#".to_string(),
+            topic_prefix: "Netix/NC-9/#".into(),
             ..MqttConfig::default()
         };
-        let point = PointConfig {
+        let mut point = PointConfig {
             device_instance: 100,
-            device_label: "Jace Neo".to_string(),
-            object_type: "analog input".to_string(),
+            object_type: "analog input".into(),
             object_instance: 2,
-            property: "present_value".to_string(),
             ..PointConfig::default()
         };
+        assert_eq!(
+            telemetry_topic(&config, &point),
+            "Netix/NC-9/device_100/analog_input_2/present_value"
+        );
 
+        point.device_label = "Jace Neo".into();
         assert_eq!(
             telemetry_topic(&config, &point),
             "Netix/NC-9/Jace_Neo/analog_input_2/present_value"
         );
-    }
 
-    #[test]
-    fn custom_tag_path_wins() {
-        let config = MqttConfig::default();
-        let point = PointConfig {
-            tag_path: "AHU1/Supply Temp".to_string(),
-            ..PointConfig::default()
-        };
-
+        point.tag_path = "AHU1/Supply Temp".into();
         assert_eq!(
             telemetry_topic(&config, &point),
-            "Netix/Site/AHU1/Supply_Temp"
+            "Netix/NC-9/AHU1/Supply_Temp"
         );
     }
 
     #[test]
-    fn publish_topic_validation_rejects_wildcards() {
+    fn publish_topic_validation_rejects_empty_and_wildcards() {
         assert!(validate_publish_topic("Netix/Site/AHU1/temp").is_ok());
-        assert_eq!(
-            validate_publish_topic("Netix/Site/#").unwrap_err(),
-            TopicError::Wildcard
-        );
-        assert_eq!(validate_publish_topic("").unwrap_err(), TopicError::Empty);
+        for (topic, expected) in [
+            ("", TopicError::Empty),
+            ("   ", TopicError::Empty),
+            ("Netix/Site/#", TopicError::Wildcard),
+            ("Netix/+/temp", TopicError::Wildcard),
+        ] {
+            let err = validate_publish_topic(topic).unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.to_string().is_empty());
+        }
     }
 }

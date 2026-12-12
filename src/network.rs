@@ -71,70 +71,61 @@ mod tests {
     use crate::config::BacnetConfig;
 
     #[test]
-    fn interface_choices_deduplicates_addresses() {
+    fn filters_bacnet_discovery_interfaces() {
+        for (name, addr, expected) in [
+            ("utun10", Ipv4Addr::new(10, 7, 0, 2), false),
+            ("lo0", Ipv4Addr::new(10, 0, 0, 1), false),
+            ("awdl0", Ipv4Addr::new(192, 168, 1, 5), false),
+            ("en0", Ipv4Addr::LOCALHOST, false),
+            ("en0", Ipv4Addr::UNSPECIFIED, false),
+            ("en0", Ipv4Addr::new(169, 254, 1, 1), false),
+            ("bridge100", Ipv4Addr::new(192, 168, 139, 3), true),
+            ("en0", Ipv4Addr::new(172, 20, 10, 3), true),
+        ] {
+            assert_eq!(
+                is_bacnet_discovery_interface(name, addr),
+                expected,
+                "{name} {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_bind_address_and_sorts_deduplicated_choices() {
         let interfaces = vec![
             NetworkInterface {
-                name: "a".to_string(),
+                name: "b".into(),
+                addr: Ipv4Addr::new(192, 168, 1, 5),
+            },
+            NetworkInterface {
+                name: "a".into(),
                 addr: Ipv4Addr::new(10, 0, 0, 1),
             },
             NetworkInterface {
-                name: "b".to_string(),
+                name: "c".into(),
                 addr: Ipv4Addr::new(10, 0, 0, 1),
             },
         ];
-
         assert_eq!(
             interface_choices(&interfaces),
-            vec![Ipv4Addr::new(10, 0, 0, 1)]
+            vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(192, 168, 1, 5)]
         );
-    }
 
-    #[test]
-    fn resolve_bind_prefers_selected_interface() {
-        let config = BacnetConfig {
+        let selected = BacnetConfig {
             selected_interface: Some(Ipv4Addr::new(10, 1, 2, 3)),
             ..BacnetConfig::default()
         };
-        let interfaces = vec![NetworkInterface {
-            name: "en0".to_string(),
-            addr: Ipv4Addr::new(192, 168, 1, 5),
-        }];
         assert_eq!(
-            resolve_bacnet_bind_address(&config, &interfaces),
+            resolve_bacnet_bind_address(&selected, &interfaces),
             Ipv4Addr::new(10, 1, 2, 3)
         );
-    }
-
-    #[test]
-    fn resolve_bind_falls_back_to_first_discovery_interface() {
-        let config = BacnetConfig::default();
-        let interfaces = vec![NetworkInterface {
-            name: "bridge100".to_string(),
-            addr: Ipv4Addr::new(192, 168, 139, 3),
-        }];
         assert_eq!(
-            resolve_bacnet_bind_address(&config, &interfaces),
-            Ipv4Addr::new(192, 168, 139, 3)
+            resolve_bacnet_bind_address(&BacnetConfig::default(), &interfaces),
+            Ipv4Addr::new(192, 168, 1, 5)
         );
-    }
-
-    #[test]
-    fn excludes_tunnel_and_link_local_interfaces() {
-        assert!(!is_bacnet_discovery_interface(
-            "utun10",
-            Ipv4Addr::new(10, 7, 0, 2)
-        ));
-        assert!(!is_bacnet_discovery_interface(
-            "en0",
-            Ipv4Addr::new(169, 254, 1, 1)
-        ));
-        assert!(is_bacnet_discovery_interface(
-            "bridge100",
-            Ipv4Addr::new(192, 168, 139, 3)
-        ));
-        assert!(is_bacnet_discovery_interface(
-            "en0",
-            Ipv4Addr::new(172, 20, 10, 3)
-        ));
+        assert_eq!(
+            resolve_bacnet_bind_address(&BacnetConfig::default(), &[]),
+            Ipv4Addr::UNSPECIFIED
+        );
     }
 }

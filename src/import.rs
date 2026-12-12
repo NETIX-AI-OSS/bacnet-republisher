@@ -57,40 +57,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_adds_new_points_and_updates_tag_paths() {
+    fn merge_adds_updates_and_preserves_existing_when_imported_fields_are_blank_or_same() {
         let existing = vec![PointConfig {
             device_instance: 1001,
-            object_type: "analog_input".to_string(),
             object_instance: 1,
-            property: "present_value".to_string(),
-            tag_path: "old/path".to_string(),
+            tag_path: "old/path".into(),
+            device_label: "Existing".into(),
             ..PointConfig::default()
         }];
         let imported = vec![
             PointConfig {
                 device_instance: 1001,
-                object_type: "analog_input".to_string(),
                 object_instance: 1,
-                property: "present_value".to_string(),
-                tag_path: "AHU-1/SupplyAirTemp".to_string(),
-                device_label: "AHU-1".to_string(),
+                tag_path: "AHU-1/SupplyAirTemp".into(),
+                device_label: "AHU-1".into(),
                 ..PointConfig::default()
             },
             PointConfig {
                 device_instance: 1001,
-                object_type: "binary_value".to_string(),
+                object_type: "binary_value".into(),
                 object_instance: 2,
-                property: "present_value".to_string(),
-                tag_path: "AHU-1/FanStatus".to_string(),
+                tag_path: "AHU-1/FanStatus".into(),
                 ..PointConfig::default()
             },
         ];
 
-        let result = merge_imported_points(&existing, &imported);
+        let first = merge_imported_points(&existing, &imported);
+        assert_eq!((first.added, first.updated, first.points.len()), (1, 1, 2));
+        assert_eq!(first.points[0].tag_path, "AHU-1/SupplyAirTemp");
+        assert_eq!(first.points[0].device_label, "AHU-1");
 
-        assert_eq!(result.added, 1);
-        assert_eq!(result.updated, 1);
-        assert_eq!(result.points.len(), 2);
-        assert_eq!(result.points[0].tag_path, "AHU-1/SupplyAirTemp");
+        // Re-importing with blank metadata or identical values must not clobber or count as updated.
+        let noop_import = vec![PointConfig {
+            device_instance: 1001,
+            object_instance: 1,
+            tag_path: "   ".into(),
+            device_label: String::new(),
+            ..PointConfig::default()
+        }];
+        let second = merge_imported_points(&first.points, &noop_import);
+        assert_eq!((second.added, second.updated), (0, 0));
+        assert_eq!(second.points[0].tag_path, "AHU-1/SupplyAirTemp");
     }
 }

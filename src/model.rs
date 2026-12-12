@@ -283,52 +283,82 @@ fn normalize_identity_part(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn telemetry_value_encodes_json_scalars() {
+    fn telemetry_value_and_identity_formatting_and_normalization() {
         assert_eq!(
             TelemetryValue::Number(12.5).as_json_value(),
             serde_json::json!(12.5)
         );
         assert_eq!(
-            TelemetryValue::Text("active".to_string()).as_json_value(),
+            TelemetryValue::Number(f64::NAN).as_json_value(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            TelemetryValue::Text("active".into()).as_json_value(),
             serde_json::json!("active")
+        );
+        assert_eq!(TelemetryValue::Number(12.5).to_string(), "12.500");
+        assert_eq!(TelemetryValue::Text("active".into()).to_string(), "active");
+
+        let a = PointConfig {
+            device_instance: 100,
+            object_type: "Analog-Input".into(),
+            object_instance: 1,
+            property: "Present Value".into(),
+            ..PointConfig::default()
+        };
+        let b = PointConfig {
+            device_instance: 100,
+            object_type: "analog_input".into(),
+            object_instance: 1,
+            property: "present_value".into(),
+            ..PointConfig::default()
+        };
+        let id_a = PointIdentity::from_point(&a);
+        let id_b = PointIdentity::from_point(&b);
+        assert_eq!(id_a, id_b);
+        assert_eq!(HashSet::from([id_a.clone(), id_b]).len(), 1);
+        assert_eq!(id_a.to_string(), "100:analog_input:1:present_value");
+        assert_eq!(
+            NetworkInterface {
+                name: "en0".into(),
+                addr: Ipv4Addr::LOCALHOST
+            }
+            .to_string(),
+            "en0 (127.0.0.1)"
         );
     }
 
     #[test]
-    fn point_status_success_clears_stale_state() {
-        let point = PointConfig {
-            device_instance: 100,
-            object_instance: 1,
-            ..PointConfig::default()
-        };
-        let sample = PointSample {
-            point,
-            value: TelemetryValue::Number(10.0),
-            topic: "Netix/Site/device_100/analog_input_1/present_value".to_string(),
-            timestamp_ms: 42,
-        };
+    fn point_status_transitions_across_read_and_publish_events() {
         let mut status = PointStatus::default();
         status.record_read_failure("timeout");
+        status.record_read_failure("timeout again");
+        assert!(status.stale);
+        assert_eq!(status.consecutive_failures, 2);
+        assert_eq!(status.last_error.as_deref(), Some("timeout again"));
 
+        let sample = PointSample {
+            point: PointConfig {
+                device_instance: 100,
+                object_instance: 1,
+                ..PointConfig::default()
+            },
+            value: TelemetryValue::Number(10.0),
+            topic: "Netix/Site/device_100/analog_input_1/present_value".into(),
+            timestamp_ms: 42,
+        };
         status.record_sample(&sample);
-
         assert!(!status.stale);
         assert_eq!(status.consecutive_failures, 0);
         assert_eq!(status.last_error, None);
         assert_eq!(status.last_value, Some(TelemetryValue::Number(10.0)));
-    }
 
-    #[test]
-    fn point_status_failure_marks_stale() {
-        let mut status = PointStatus::default();
-
-        status.record_read_failure("timeout");
-        status.record_read_failure("timeout again");
-
-        assert!(status.stale);
-        assert_eq!(status.consecutive_failures, 2);
-        assert_eq!(status.last_error.as_deref(), Some("timeout again"));
+        status.record_publish_failure("broker down");
+        assert_eq!(status.last_publish_error.as_deref(), Some("broker down"));
+        status.record_publish_success();
+        assert_eq!(status.last_publish_error, None);
     }
 }

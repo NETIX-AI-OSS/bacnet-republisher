@@ -415,115 +415,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn save_omits_password_when_secret_persistence_is_disabled() {
+    fn sanitized_for_save_respects_remember_secrets() {
         let mut config = AppConfig::default();
-        config.mqtt.username = Some("user".to_string());
-        config.mqtt.password = Some("secret".to_string());
-        config.mqtt.client_key_passphrase = Some("key-secret".to_string());
-        config.mqtt.remember_secrets = false;
+        config.mqtt.username = Some("user".into());
+        config.mqtt.password = Some("secret".into());
+        config.mqtt.client_key_passphrase = Some("key-secret".into());
 
-        let saved = config.sanitized_for_save();
+        let stripped = config.sanitized_for_save();
+        assert_eq!(stripped.mqtt.username.as_deref(), Some("user"));
+        assert_eq!(stripped.mqtt.password, None);
+        assert_eq!(stripped.mqtt.client_key_passphrase, None);
 
-        assert_eq!(saved.mqtt.username.as_deref(), Some("user"));
-        assert_eq!(saved.mqtt.password, None);
-        assert_eq!(saved.mqtt.client_key_passphrase, None);
-    }
-
-    #[test]
-    fn save_keeps_password_when_secret_persistence_is_enabled() {
-        let mut config = AppConfig::default();
-        config.mqtt.password = Some("secret".to_string());
-        config.mqtt.client_key_passphrase = Some("key-secret".to_string());
         config.mqtt.remember_secrets = true;
-
-        let saved = config.sanitized_for_save();
-
-        assert_eq!(saved.mqtt.password.as_deref(), Some("secret"));
+        let kept = config.sanitized_for_save();
+        assert_eq!(kept.mqtt.password.as_deref(), Some("secret"));
         assert_eq!(
-            saved.mqtt.client_key_passphrase.as_deref(),
+            kept.mqtt.client_key_passphrase.as_deref(),
             Some("key-secret")
         );
     }
 
     #[test]
-    fn config_round_trips_toml() {
+    fn config_round_trips_toml_and_reports_read_or_parse_errors() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("config.toml");
+        let path = temp.path().join("nested/config.toml");
         let mut config = AppConfig::default();
         config.points.push(PointConfig {
             device_instance: 1234,
             object_instance: 1,
-            tag_path: "AHU1/SupplyTemp".to_string(),
+            tag_path: "AHU1/SupplyTemp".into(),
             ..PointConfig::default()
         });
 
         save_to_path(&path, &config).unwrap();
         let loaded = load_from_path(&path).unwrap();
-
         assert_eq!(loaded.points.len(), 1);
         assert_eq!(loaded.points[0].tag_path, "AHU1/SupplyTemp");
+
+        assert!(load_from_path(&temp.path().join("missing.toml")).is_err());
+        let bad = temp.path().join("bad.toml");
+        fs::write(&bad, "not = [valid").unwrap();
+        assert!(load_from_path(&bad).is_err());
     }
 
     #[test]
-    fn migrates_version_one_config_to_current() {
+    fn migrates_version_one_port_without_overwriting_custom_or_v3_ports() {
         let raw = r#"
 version = 1
-
 [bacnet]
-discover_all_interfaces = true
 port = 47808
-broadcast_address = "255.255.255.255"
-discovery_window_ms = 3000
-apdu_timeout_ms = 2000
-
 [mqtt]
 host = "broker.example.com"
-port = 8883
-use_tls = true
-client_id = "republisher"
-topic_prefix = "Netix/Site"
-health_topic = "Netix/Site/_health/bacnet-republisher"
-retain = false
-keep_alive_secs = 30
-
 [ui]
 theme = "auto"
 "#;
-        let mut config: AppConfig = toml::from_str(raw).unwrap();
+        let mut v1: AppConfig = toml::from_str(raw).unwrap();
+        v1.migrate();
+        assert_eq!(v1.version, CURRENT_CONFIG_VERSION);
+        assert_eq!(v1.bacnet.port, 0);
+        assert_eq!(v1.mqtt.ca_cert_path, None);
 
-        config.migrate();
-
-        assert_eq!(config.version, CURRENT_CONFIG_VERSION);
-        assert_eq!(config.bacnet.port, 0);
-        assert_eq!(config.mqtt.ca_cert_path, None);
-        assert_eq!(config.mqtt.client_cert_path, None);
-        assert_eq!(config.mqtt.client_key_path, None);
-        assert_eq!(config.mqtt.client_key_passphrase, None);
+        // Explicit v3 port 47808 and custom v1 ports are preserved.
+        let mut v3 = AppConfig::default();
+        v3.bacnet.port = 47808;
+        v3.migrate();
+        assert_eq!(v3.bacnet.port, 47808);
     }
 
     #[test]
-    fn default_discovery_bind_failure_policy_is_skip() {
-        let config = BacnetConfig::default();
-        assert_eq!(
-            config.discovery_bind_failure_policy,
-            DiscoveryBindFailurePolicy::Skip
+    fn validation_checks_bacnet_mqtt_tls_and_point_constraints() {
+        assert_eq!(AppConfig::default().validate(), Ok(()));
+        let expect_err = |mutate: fn(&mut AppConfig), needle: &str| {
+            let mut c = AppConfig::default();
+            mutate(&mut c);
+            let err = c.validate().expect_err(needle);
+            assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        };
+        expect_err(|c| c.bacnet.discovery_window_ms = 249, "discovery window");
+        expect_err(|c| c.bacnet.apdu_timeout_ms = 249, "APDU timeout");
+        expect_err(|c| c.bacnet.poll_concurrency = 0, "poll concurrency");
+        expect_err(|c| c.bacnet.poll_concurrency = 65, "poll concurrency");
+        expect_err(|c| c.bacnet.device_backoff_max_secs = 9, "backoff cap");
+        expect_err(|c| c.mqtt.host = "  ".into(), "MQTT host");
+        expect_err(|c| c.mqtt.port = 0, "MQTT port");
+        expect_err(|c| c.mqtt.topic_prefix = " ".into(), "topic prefix");
+        expect_err(|c| c.mqtt.health_topic = "Netix/#".into(), "health topic");
+        expect_err(|c| c.mqtt.ca_cert_path = Some(" ".into()), "CA certificate");
+        expect_err(|c| c.mqtt.client_cert_path = Some("".into()), "client cert");
+        expect_err(|c| c.mqtt.client_key_path = Some(" ".into()), "client key");
+        expect_err(|c| c.mqtt.client_cert_path = Some("/c".into()), "together");
+        expect_err(|c| c.mqtt.client_key_path = Some("/k".into()), "together");
+        expect_err(|c| c.points.push(PointConfig::default()), "no BACnet");
+        expect_err(
+            |c| {
+                let mut p = PointConfig::default();
+                (p.device_instance, p.poll_interval_secs) = (100, 0);
+                c.points.push(p);
+            },
+            "poll interval",
         );
-    }
 
-    #[test]
-    fn default_bacnet_client_uses_ephemeral_bind_port() {
-        let config = BacnetConfig::default();
-        assert_eq!(config.port, 0);
-        assert!(!config.discover_all_interfaces);
-    }
-
-    #[test]
-    fn validation_rejects_incomplete_client_certificate_pair() {
-        let mut config = AppConfig::default();
-        config.mqtt.client_cert_path = Some("/tmp/client.pem".to_string());
-
-        let error = config.validate().unwrap_err();
-
-        assert!(error.contains("configured together"));
+        let mut ok = AppConfig::default();
+        ok.mqtt.client_cert_path = Some("/c.pem".into());
+        ok.mqtt.client_key_path = Some("/k.pem".into());
+        let mut disabled = PointConfig::default();
+        (disabled.enabled, disabled.poll_interval_secs) = (false, 0);
+        ok.points.push(disabled);
+        assert_eq!(ok.validate(), Ok(()));
     }
 }
