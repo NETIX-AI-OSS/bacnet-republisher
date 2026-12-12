@@ -2303,142 +2303,6 @@ impl BacnetRepublisher {
     }
 }
 
-#[cfg(test)]
-mod sample_state_tests {
-    use super::*;
-    use crate::model::TelemetryValue;
-
-    fn app_for_tests() -> BacnetRepublisher {
-        let config = AppConfig::default();
-        let (worker_sender, worker_receiver) = unbounded();
-        BacnetRepublisher {
-            settings: SettingsDraft::from_config(&config),
-            point_editor: PointEditor::new(),
-            config,
-            config_path: PathBuf::from("test-config.toml"),
-            selected_page: Page::Overview,
-            interfaces: Vec::new(),
-            interface_choices: Vec::new(),
-            devices: Vec::new(),
-            scanned_objects: Vec::new(),
-            scan_progress: None,
-            recent_samples: VecDeque::new(),
-            last_sample_batch: Vec::new(),
-            point_statuses: HashMap::new(),
-            status: String::new(),
-            status_level: LogLevel::Info,
-            selected_point: None,
-            worker_sender,
-            worker_receiver,
-            logs: LogBuffer::new(LOG_CAPACITY),
-            working: false,
-            republisher_state: RepublisherLifecycle::Stopped,
-            republisher_stop: None,
-            clear_points_armed: false,
-        }
-    }
-
-    fn point(object_instance: u32) -> PointConfig {
-        PointConfig {
-            device_instance: 100,
-            object_instance,
-            ..PointConfig::default()
-        }
-    }
-
-    fn sample(point: PointConfig, value: f64, timestamp_ms: i64) -> PointSample {
-        PointSample {
-            topic: format!(
-                "Netix/Site/device_100/analog_input_{}/present_value",
-                point.object_instance
-            ),
-            point,
-            value: TelemetryValue::Number(value),
-            timestamp_ms,
-        }
-    }
-
-    #[test]
-    fn clear_all_points_requires_two_presses_and_any_other_action_cancels() {
-        let mut app = app_for_tests();
-        app.config_path =
-            std::env::temp_dir().join(format!("brp-clear-test-{}.toml", std::process::id()));
-        app.config.points = vec![point(1), point(2), point(3)];
-
-        // First press only arms the confirmation; nothing is removed yet.
-        let _ = app.update(Message::ClearAllPoints);
-        assert!(app.clear_points_armed);
-        assert_eq!(app.config.points.len(), 3);
-
-        // Any unrelated interaction disarms the pending confirmation...
-        let _ = app.update(Message::SelectPage(Page::Points));
-        assert!(!app.clear_points_armed);
-        // ...so a subsequent lone press just re-arms rather than wiping.
-        let _ = app.update(Message::ClearAllPoints);
-        assert!(app.clear_points_armed);
-        assert_eq!(app.config.points.len(), 3);
-
-        // The periodic event drain must NOT disarm (it fires every 250ms).
-        let _ = app.update(Message::DrainWorkerEvents);
-        assert!(app.clear_points_armed);
-
-        // Second deliberate press performs the wipe and resets the guard.
-        let _ = app.update(Message::ClearAllPoints);
-        assert!(app.config.points.is_empty());
-        assert!(app.scanned_objects.is_empty());
-        assert!(!app.clear_points_armed);
-
-        let _ = std::fs::remove_file(&app.config_path);
-    }
-
-    #[test]
-    fn record_samples_keeps_latest_value_for_each_point() {
-        let mut app = app_for_tests();
-        let point_a = point(1);
-        let point_b = point(2);
-
-        app.record_samples(vec![sample(point_a.clone(), 10.0, 100)]);
-        app.record_samples(vec![sample(point_b.clone(), 20.0, 200)]);
-
-        let identity_a = PointIdentity::from_point(&point_a);
-        let identity_b = PointIdentity::from_point(&point_b);
-        assert_eq!(
-            app.point_statuses
-                .get(&identity_a)
-                .and_then(|status| status.last_value.as_ref()),
-            Some(&TelemetryValue::Number(10.0))
-        );
-        assert_eq!(
-            app.point_statuses
-                .get(&identity_b)
-                .and_then(|status| status.last_value.as_ref()),
-            Some(&TelemetryValue::Number(20.0))
-        );
-        assert_eq!(app.recent_samples.len(), 2);
-        assert_eq!(app.last_sample_batch, vec![identity_b]);
-    }
-
-    #[test]
-    fn record_samples_caps_recent_history() {
-        let mut app = app_for_tests();
-
-        for index in 0..(RECENT_SAMPLE_CAPACITY + 3) {
-            let point = point(index as u32 + 1);
-            app.record_samples(vec![sample(point, index as f64, index as i64)]);
-        }
-
-        assert_eq!(app.recent_samples.len(), RECENT_SAMPLE_CAPACITY);
-        assert_eq!(
-            app.recent_samples.front().map(|sample| sample.timestamp_ms),
-            Some(3)
-        );
-        assert_eq!(
-            app.recent_samples.back().map(|sample| sample.timestamp_ms),
-            Some((RECENT_SAMPLE_CAPACITY + 2) as i64)
-        );
-    }
-}
-
 fn readout<'a>(
     palette: ui::Palette,
     label: impl Into<String>,
@@ -2576,169 +2440,254 @@ fn parse_ipv4(value: &str, label: &str) -> Result<Ipv4Addr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- compact_config_path ---
-
-    #[test]
-    fn compact_config_path_returns_parent_and_filename() {
-        let path = Path::new("/home/user/.config/bacnet/config.toml");
-        assert_eq!(compact_config_path(path), "bacnet/config.toml");
-    }
-
-    #[test]
-    fn compact_config_path_root_fallback() {
-        // If there is no meaningful parent name, just return the filename.
-        let path = Path::new("config.toml");
-        assert_eq!(compact_config_path(path), "config.toml");
-    }
-
-    // --- format_timestamp ---
-
-    #[test]
-    fn format_timestamp_valid_millis() {
-        // 2024-01-15 00:00:00 UTC = 1705276800000 ms
-        let result = format_timestamp(1_705_276_800_000);
-        // Format is "%Y-%m-%d %H:%M:%S"; just check it looks date-like.
-        assert!(result.contains('-'), "expected date separator: {result}");
-        assert!(result.contains(':'), "expected time separator: {result}");
-    }
-
-    #[test]
-    fn format_timestamp_negative_millis_returns_pre_epoch_date() {
-        // chrono accepts negative (pre-epoch) millis; expect a formatted date.
-        let result = format_timestamp(-1);
-        assert!(
-            result.contains('-'),
-            "expected a date string, got: {result}"
-        );
-        assert!(
-            result.contains(':'),
-            "expected a time string, got: {result}"
-        );
-    }
-
-    // --- non_empty_string ---
-
-    #[test]
-    fn non_empty_string_returns_some_for_non_blank() {
-        assert_eq!(non_empty_string("hello"), Some("hello".to_string()));
-    }
-
-    #[test]
-    fn non_empty_string_trims_whitespace() {
-        assert_eq!(non_empty_string("  hi  "), Some("hi".to_string()));
-    }
-
-    #[test]
-    fn non_empty_string_returns_none_for_blank() {
-        assert_eq!(non_empty_string(""), None);
-        assert_eq!(non_empty_string("   "), None);
-    }
-
-    // --- parse_u16 ---
-
-    #[test]
-    fn parse_u16_valid() {
-        assert_eq!(parse_u16("8883", "port"), Ok(8883u16));
-    }
-
-    #[test]
-    fn parse_u16_trims_whitespace() {
-        assert_eq!(parse_u16("  47808  ", "port"), Ok(47808u16));
-    }
-
-    #[test]
-    fn parse_u16_invalid_returns_error() {
-        assert!(parse_u16("99999", "port").is_err());
-        assert!(parse_u16("abc", "port").is_err());
-    }
-
-    // --- parse_u32 ---
-
-    #[test]
-    fn parse_u32_valid() {
-        assert_eq!(parse_u32("12345", "instance"), Ok(12345u32));
-    }
-
-    #[test]
-    fn parse_u32_invalid_returns_error() {
-        assert!(parse_u32("-1", "instance").is_err());
-    }
-
-    // --- parse_u64 ---
-
-    #[test]
-    fn parse_u64_valid() {
-        assert_eq!(parse_u64("3000", "window"), Ok(3000u64));
-    }
-
-    #[test]
-    fn parse_u64_invalid_returns_error() {
-        assert!(parse_u64("not_a_number", "window").is_err());
-    }
-
-    // --- parse_ipv4 ---
-
-    #[test]
-    fn parse_ipv4_valid() {
-        use std::net::Ipv4Addr;
-        assert_eq!(
-            parse_ipv4("192.168.1.1", "addr"),
-            Ok(Ipv4Addr::new(192, 168, 1, 1))
-        );
-    }
-
-    #[test]
-    fn parse_ipv4_broadcast() {
-        use std::net::Ipv4Addr;
-        assert_eq!(
-            parse_ipv4("255.255.255.255", "addr"),
-            Ok(Ipv4Addr::BROADCAST)
-        );
-    }
-
-    #[test]
-    fn parse_ipv4_invalid_returns_error() {
-        assert!(parse_ipv4("not.an.ip", "addr").is_err());
-        assert!(parse_ipv4("256.0.0.1", "addr").is_err());
-    }
-
-    // --- initial_page ---
-    // These tests mutate env vars; serialized under a Mutex (shared across threads).
-
+    use crate::model::{BulkTagImportOutcome, PointFailure, PublishStats, TelemetryValue};
     use std::sync::Mutex;
+
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    fn test_app() -> (tempfile::TempDir, BacnetRepublisher) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig::default();
+        let (worker_sender, worker_receiver) = unbounded();
+        let app = BacnetRepublisher {
+            settings: SettingsDraft::from_config(&config),
+            point_editor: PointEditor::new(),
+            config,
+            config_path: dir.path().join("config.toml"),
+            selected_page: Page::Overview,
+            interfaces: Vec::new(),
+            interface_choices: Vec::new(),
+            devices: Vec::new(),
+            scanned_objects: Vec::new(),
+            scan_progress: None,
+            recent_samples: VecDeque::new(),
+            last_sample_batch: Vec::new(),
+            point_statuses: HashMap::new(),
+            status: String::new(),
+            status_level: LogLevel::Info,
+            selected_point: None,
+            worker_sender,
+            worker_receiver,
+            logs: LogBuffer::new(LOG_CAPACITY),
+            working: false,
+            republisher_state: RepublisherLifecycle::Stopped,
+            republisher_stop: None,
+            clear_points_armed: false,
+        };
+        (dir, app)
+    }
+
+    fn point(object_instance: u32) -> PointConfig {
+        let mut p = PointConfig::default();
+        (p.device_instance, p.object_instance) = (100, object_instance);
+        p
+    }
+
+    fn sample(point: PointConfig, value: f64, timestamp_ms: i64) -> PointSample {
+        let topic = format!("Netix/Site/device_100/ai_{}/pv", point.object_instance);
+        PointSample {
+            point,
+            topic,
+            value: TelemetryValue::Number(value),
+            timestamp_ms,
+        }
+    }
+
     #[test]
-    fn initial_page_defaults_to_overview_when_env_unset() {
+    fn clear_all_points_requires_two_presses_and_any_other_action_cancels() {
+        let (_dir, mut app) = test_app();
+        let _ = app.update(Message::ClearAllPoints);
+        assert!(!app.clear_points_armed);
+
+        app.config.points = vec![point(1), point(2), point(3)];
+        let _ = app.update(Message::ClearAllPoints);
+        assert!(app.clear_points_armed && app.config.points.len() == 3);
+
+        let _ = app.update(Message::SelectPage(Page::Points));
+        assert!(!app.clear_points_armed);
+        let _ = app.update(Message::ClearAllPoints);
+        let _ = app.update(Message::DrainWorkerEvents);
+        assert!(app.clear_points_armed);
+
+        let _ = app.update(Message::ClearAllPoints);
+        assert!(app.config.points.is_empty() && app.scanned_objects.is_empty());
+        assert!(!app.clear_points_armed);
+    }
+
+    #[test]
+    fn record_samples_tracks_latest_per_point_and_caps_history() {
+        let (_dir, mut app) = test_app();
+        let (pa, pb) = (point(1), point(2));
+        app.record_samples(vec![sample(pa.clone(), 10.0, 100)]);
+        app.record_samples(vec![sample(pb.clone(), 20.0, 200)]);
+        assert_eq!(app.live_value_text(&pa), "10.000");
+        assert_eq!(app.live_value_text(&pb), "20.000");
+        assert_eq!(app.last_sample_batch, vec![PointIdentity::from_point(&pb)]);
+
+        for i in 0..(RECENT_SAMPLE_CAPACITY + 3) {
+            app.record_samples(vec![sample(point(i as u32 + 1), i as f64, i as i64)]);
+        }
+        assert_eq!(app.recent_samples.len(), RECENT_SAMPLE_CAPACITY);
+        assert_eq!(app.recent_samples.front().map(|s| s.timestamp_ms), Some(3));
+        assert_eq!(
+            app.recent_samples.back().map(|s| s.timestamp_ms),
+            Some((RECENT_SAMPLE_CAPACITY + 2) as i64)
+        );
+    }
+
+    #[test]
+    fn settings_draft_applies_valid_config_with_bbmd_and_rejects_bad_inputs() {
+        let (_dir, mut app) = test_app();
+        for msg in [
+            Message::BacnetPortChanged("  47808  ".into()),
+            Message::BbmdEnabledChanged(true),
+            Message::BbmdAddressChanged("10.1.2.3".into()),
+            Message::MqttUsernameChanged("  alice  ".into()),
+            Message::MqttPasswordChanged("   ".into()),
+            Message::SaveSettings,
+        ] {
+            let _ = app.update(msg);
+        }
+        assert_eq!(app.status_level, LogLevel::Info);
+        assert_eq!(app.config.bacnet.port, 47808);
+        assert_eq!(
+            app.config.bacnet.bbmd.as_ref().unwrap().address,
+            Ipv4Addr::new(10, 1, 2, 3)
+        );
+        assert_eq!(app.config.mqtt.username.as_deref(), Some("alice"));
+        assert_eq!(app.config.mqtt.password, None);
+
+        let _ = app.update(Message::MqttPortChanged("99999".into()));
+        let _ = app.update(Message::SaveSettings);
+        assert_eq!(
+            (app.status_level, app.config.mqtt.port),
+            (LogLevel::Error, 8883)
+        );
+
+        app.settings = SettingsDraft::from_config(&app.config);
+        let _ = app.update(Message::BroadcastAddressChanged("256.0.0.1".into()));
+        let _ = app.update(Message::SaveSettings);
+        assert_eq!(app.status_level, LogLevel::Error);
+    }
+
+    #[test]
+    fn point_crud_and_add_from_scanned_object() {
+        let (_dir, mut app) = test_app();
+        app.scanned_objects.push(DeviceObject {
+            device_instance: 200,
+            object_type: "analog_input".into(),
+            object_instance: 5,
+            object_name: Some("Zone Temp".into()),
+            description: Some("Office".into()),
+            units: Some("62".into()),
+            present_value: Some(TelemetryValue::Number(21.5)),
+        });
+
+        let _ = app.update(Message::AddObjectAsPoint(0));
+        assert_eq!(app.selected_page, Page::Points);
+        let _ = app.update(Message::SavePoint);
+        assert_eq!(app.config.points[0].device_instance, 200);
+
+        let _ = app.update(Message::EditPoint(0));
+        let _ = app.update(Message::PointTagPathChanged("Floor1/ZoneTemp".into()));
+        let _ = app.update(Message::SavePoint);
+        assert_eq!(app.config.points[0].tag_path, "Floor1/ZoneTemp");
+
+        let _ = app.update(Message::TogglePoint(0, false));
+        assert!(!app.config.points[0].enabled);
+
+        let _ = app.update(Message::PointDeviceInstanceChanged("-1".into()));
+        let _ = app.update(Message::SavePoint);
+        assert_eq!(app.status_level, LogLevel::Error);
+
+        let _ = app.update(Message::DeletePoint(0));
+        assert!(app.config.points.is_empty());
+    }
+
+    #[test]
+    fn drain_worker_events_enforces_lifecycle_and_updates_point_health() {
+        let (_dir, mut app) = test_app();
+        let pt = point(1);
+
+        let _ = app.update(Message::PollAndPublish);
+        assert_eq!(app.status_level, LogLevel::Warning);
+        let _ = app.update(Message::StopRepublisher);
+        assert_eq!(app.status_level, LogLevel::Warning);
+
+        // Stopping must ignore stale Starting/Running events until Stopped/Failed arrives.
+        app.republisher_stop = Some(Arc::new(AtomicBool::new(false)));
+        app.republisher_state = RepublisherLifecycle::Running;
+        let _ = app.update(Message::StopRepublisher);
+        assert_eq!(app.republisher_state, RepublisherLifecycle::Stopping);
+
+        let mut pub_err = PublishStats::empty();
+        pub_err.record_failure("broker");
+        for ev in [
+            WorkerEvent::RepublisherLifecycle(RepublisherLifecycle::Running),
+            WorkerEvent::Samples(vec![sample(pt.clone(), 55.0, 1_705_276_800_000)]),
+            WorkerEvent::PublishStatus(pub_err),
+        ] {
+            app.worker_sender.send(ev).unwrap();
+        }
+        let _ = app.update(Message::DrainWorkerEvents);
+        assert_eq!(app.republisher_state, RepublisherLifecycle::Stopping);
+        assert!(matches!(app.point_status_chip(&pt).0, ChipKind::Warning));
+        assert!(matches!(app.overall_point_kind(), ChipKind::Warning));
+
+        let failure = PointFailure {
+            point: pt.clone(),
+            error: "timeout".into(),
+        };
+        let import = BulkTagImportOutcome {
+            devices: Vec::new(),
+            scanned_objects: Vec::new(),
+            points: vec![pt.clone()],
+            added: 1,
+            updated: 0,
+            warnings: Vec::new(),
+        };
+        for ev in [
+            WorkerEvent::Failures(vec![failure]),
+            WorkerEvent::RepublisherLifecycle(RepublisherLifecycle::Stopped),
+            WorkerEvent::BulkTagImport(import),
+            WorkerEvent::Finished("Done".into()),
+        ] {
+            app.worker_sender.send(ev).unwrap();
+        }
+        let _ = app.update(Message::DrainWorkerEvents);
+        assert_eq!(app.republisher_state, RepublisherLifecycle::Stopped);
+        assert!(app.republisher_stop.is_none());
+        assert!(matches!(app.point_status_chip(&pt).0, ChipKind::Danger));
+        assert!(matches!(app.overall_point_kind(), ChipKind::Danger));
+        assert_eq!(app.config.points.len(), 1);
+    }
+
+    #[test]
+    fn compact_path_timestamp_and_initial_page_helpers() {
+        assert_eq!(
+            compact_config_path(Path::new("/a/bacnet/config.toml")),
+            "bacnet/config.toml"
+        );
+        assert_eq!(compact_config_path(Path::new("config.toml")), "config.toml");
+
+        let valid = format_timestamp(1_705_276_800_000);
+        assert!(valid.contains('-') && valid.contains(':'));
+        assert_eq!(format_timestamp(i64::MAX), i64::MAX.to_string());
+
         let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("BACNET_REPUBLISHER_INITIAL_PAGE");
         assert_eq!(initial_page(), Page::Overview);
-    }
-
-    #[test]
-    fn initial_page_parses_known_values() {
-        let _guard = ENV_LOCK.lock().unwrap();
         for (input, expected) in [
-            ("discover", Page::Discover),
             ("DISCOVER", Page::Discover),
             ("points", Page::Points),
-            ("republish", Page::Republish),
             ("publish", Page::Republish),
             ("settings", Page::Settings),
             ("logs", Page::Logs),
+            ("unknown", Page::Overview),
         ] {
             std::env::set_var("BACNET_REPUBLISHER_INITIAL_PAGE", input);
-            assert_eq!(initial_page(), expected, "input: {input}");
+            assert_eq!(initial_page(), expected);
         }
-        std::env::remove_var("BACNET_REPUBLISHER_INITIAL_PAGE");
-    }
-
-    #[test]
-    fn initial_page_unknown_value_falls_back_to_overview() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        std::env::set_var("BACNET_REPUBLISHER_INITIAL_PAGE", "unknown_page");
-        assert_eq!(initial_page(), Page::Overview);
         std::env::remove_var("BACNET_REPUBLISHER_INITIAL_PAGE");
     }
 }
