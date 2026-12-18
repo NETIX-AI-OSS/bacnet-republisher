@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   check:
+    # Fork pull requests never reach the self-hosted runners (CI-01).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Format, clippy, and tests
     runs-on:
       group: e2e-worker
@@ -21,7 +23,7 @@ jobs:
       - name: Install container build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Rust toolchain
         run: |
