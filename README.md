@@ -29,14 +29,15 @@ MQTT TLS uses platform root certificates by default. Operators can optionally co
 
 ## Windows signing
 
-The release workflow expects these GitHub secrets:
+The release workflow signs the executable with Azure Trusted Signing through GitHub OIDC, in the `release` environment; no certificate file is stored. It expects these GitHub secrets:
 
-- `WINDOWS_CODESIGN_CERT_BASE64`: base64-encoded PFX.
-- `WINDOWS_CODESIGN_CERT_PASSWORD`: PFX password.
+- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`: the Azure identity used for the OIDC login.
 
-Optional repository variable:
+Repository variables:
 
-- `WINDOWS_CODESIGN_TIMESTAMP_URL`: timestamp server URL. Defaults to `http://timestamp.digicert.com`.
+- `TRUSTED_SIGNING_ENDPOINT`, `TRUSTED_SIGNING_ACCOUNT_NAME`, `TRUSTED_SIGNING_PROFILE_NAME`: the Trusted Signing account and certificate profile.
+
+The timestamp server is fixed in the workflow (`http://timestamp.acs.microsoft.com/`).
 
 Tag a release as `v*` to build, sign, verify, zip, and publish the Windows executable.
 
@@ -44,7 +45,7 @@ Release assets are the platform zip files (`bacnet-republisher-<tag>-windows-x86
 
 ## Configuration
 
-Copy [config.example.toml](config.example.toml) to `config.toml` next to the executable and edit it there, or configure everything from Settings in the app. The local `config.toml` is gitignored.
+The app reads and saves `config.toml` in the per-user OS config directory (see `config_path` in `src/config.rs`), not next to the executable. Copy [config.example.toml](config.example.toml) there and edit it, or configure everything from Settings in the app. A `config.toml` in the repository root is gitignored.
 
 ## Development
 
