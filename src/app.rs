@@ -2377,11 +2377,28 @@ fn format_timestamp(timestamp_ms: i64) -> String {
     Timestamp::from_millisecond(timestamp_ms)
         .map(|timestamp| {
             timestamp
-                .to_zoned_datetime(TimeZone::system())
+                .to_zoned_datetime(local_time_zone(timestamp))
                 .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
         .unwrap_or_else(|_| timestamp_ms.to_string())
+}
+
+#[cfg(not(windows))]
+fn local_time_zone(_: Timestamp) -> TimeZone {
+    TimeZone::try_system()
+        .or_else(|_| TimeZone::try_system_with_tz_env(None))
+        .unwrap_or(TimeZone::UTC)
+}
+
+// Ask Windows for the offset so its own rules and daylight saving switch apply.
+#[cfg(windows)]
+fn local_time_zone(timestamp: Timestamp) -> TimeZone {
+    time::OffsetDateTime::from_unix_timestamp(timestamp.as_second())
+        .ok()
+        .and_then(|utc| time::UtcOffset::local_offset_at(utc).ok())
+        .and_then(|offset| jiff::tz::Offset::from_seconds(offset.whole_seconds()).ok())
+        .map_or(TimeZone::UTC, TimeZone::fixed)
 }
 
 fn compact_config_path(path: &Path) -> String {
@@ -2660,6 +2677,26 @@ mod tests {
         assert!(matches!(app.point_status_chip(&pt).0, ChipKind::Danger));
         assert!(matches!(app.overall_point_kind(), ChipKind::Danger));
         assert_eq!(app.config.points.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timestamps_match_windows_local_time_all_year() {
+        let now = crate::model::now_millis();
+        let samples: Vec<i64> = (0..12).map(|month| now + month * 30 * 86_400_000).collect();
+        let list = samples.iter().map(i64::to_string).collect::<Vec<_>>();
+        let script = format!(
+            "{} | ForEach-Object {{ [DateTimeOffset]::FromUnixTimeMilliseconds($_).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture) }}",
+            list.join(",")
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        let windows = String::from_utf8(output.stdout).unwrap();
+        let ours: Vec<String> = samples.into_iter().map(format_timestamp).collect();
+        println!("{}", ours.join("\n"));
+        assert_eq!(ours, windows.lines().collect::<Vec<_>>());
     }
 
     #[test]

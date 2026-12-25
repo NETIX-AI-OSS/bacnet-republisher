@@ -23,7 +23,7 @@ directories = "6.0"
 futures-util = { version = "0.3", default-features = false }
 get_if_addrs = "0.5"
 iced = { version = "0.14", features = ["fira-sans", "image", "tokio", "svg"] }
-jiff = "1.1"
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rumqttc = { package = "rumqttc-v4-next", version = "0.34.0" }
 rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
@@ -32,6 +32,9 @@ thiserror = "2.0"
 tokio = { version = "1.48", features = ["rt-multi-thread", "time"] }
 toml = "0.9"
 tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+time = { version = "0.3.55", default-features = false, features = ["local-offset"] }
 
 [dev-dependencies]
 bacnet-encoding = "0.9.0"

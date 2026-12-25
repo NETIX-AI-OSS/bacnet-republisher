@@ -54,3 +54,26 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+  windows:
+    # Fork pull requests never reach the self-hosted runners.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Windows tests
+    runs-on: [build-only-windows, Windows, X64]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Show the time zone the tests run in
+        run: tzutil /g
+
+      - name: Run tests
+        run: cargo +stable test --locked
+
+      - name: Show the local times compared with Windows
+        run: cargo +stable test --locked --lib timestamps_match_windows -- --nocapture

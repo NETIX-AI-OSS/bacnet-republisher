@@ -41,7 +41,7 @@ There is no tenant or user model. The user's settings live in `config.toml` in t
 - `vendor/bacnet-transport/` is a patched copy of the upstream rusty-bacnet crate (MIT, credited in `NOTICE`). Prefer an upstream fix.
 
 ## Verify
-Linux needs the X11/Wayland/GL dev packages listed in `.github/workflows/ci.yml`; macOS and Windows build as is. CI runs exactly these three:
+Linux needs the X11/Wayland/GL dev packages listed in `.github/workflows/ci.yml`; macOS and Windows build as is. CI runs exactly these three on Linux, and the tests on Windows:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets -- -D warnings`
 - `cargo test --locked` (loopback tests bind localhost UDP; smoke tests stay ignored)
