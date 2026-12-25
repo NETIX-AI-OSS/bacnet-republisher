@@ -11,12 +11,12 @@ use crate::worker::{
     spawn_discovery, spawn_object_scan, spawn_poll_and_publish, spawn_republisher,
     spawn_scan_all_objects, RepublisherLifecycle, WorkerEvent,
 };
-use chrono::{DateTime, Local, Utc};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use iced::widget::{
     checkbox, column, container, pick_list, progress_bar, row, scrollable, text, Column,
 };
 use iced::{theme, window, Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
+use jiff::{tz::TimeZone, Timestamp};
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -2374,14 +2374,14 @@ fn initial_page() -> Page {
 }
 
 fn format_timestamp(timestamp_ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+    Timestamp::from_millisecond(timestamp_ms)
         .map(|timestamp| {
             timestamp
-                .with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S")
+                .to_zoned_datetime(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string()
         })
-        .unwrap_or_else(|| timestamp_ms.to_string())
+        .unwrap_or_else(|_| timestamp_ms.to_string())
 }
 
 fn compact_config_path(path: &Path) -> String {
@@ -2672,6 +2672,7 @@ mod tests {
 
         let valid = format_timestamp(1_705_276_800_000);
         assert!(valid.contains('-') && valid.contains(':'));
+        assert!(valid.starts_with("2024-01-1") && valid.len() == 19);
         assert_eq!(format_timestamp(i64::MAX), i64::MAX.to_string());
 
         let _guard = ENV_LOCK.lock().unwrap();

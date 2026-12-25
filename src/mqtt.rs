@@ -1,13 +1,16 @@
 use crate::config::MqttConfig;
 use crate::model::{PointSample, PublishStats};
 use anyhow::{anyhow, Context, Result};
+use rumqttc::tokio_rustls::rustls::pki_types::{
+    pem::{self, PemObject},
+    CertificateDer, PrivateKeyDer,
+};
 use rumqttc::{
     AsyncClient, Event, MqttOptions, Packet, PublishOptions, QoS, TlsConfiguration, Transport,
 };
 use serde_json::json;
 use std::fs;
 use std::future::Future;
-use std::io::BufReader;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -338,24 +341,38 @@ fn load_native_root_store() -> Result<rumqttc::tokio_rustls::rustls::RootCertSto
     Ok(roots)
 }
 
-fn load_cert_chain(
-    path: &Path,
-) -> Result<Vec<rumqttc::tokio_rustls::rustls::pki_types::CertificateDer<'static>>> {
+fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut reader = BufReader::new(raw.as_slice());
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_reader_iter(raw.as_slice())
         .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(pem_error)
         .with_context(|| format!("failed to parse certificates from {}", path.display()))
 }
 
-fn load_private_key(
-    path: &Path,
-) -> Result<rumqttc::tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>> {
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut reader = BufReader::new(raw.as_slice());
-    rustls_pemfile::private_key(&mut reader)
+    PrivateKeyDer::pem_reader_iter(raw.as_slice())
+        .next()
+        .transpose()
+        .map_err(pem_error)
         .with_context(|| format!("failed to parse private key from {}", path.display()))?
         .ok_or_else(|| anyhow!("no private key found in {}", path.display()))
+}
+
+// pem::Error prints labels as byte arrays; keep them readable in the log.
+fn pem_error(error: pem::Error) -> anyhow::Error {
+    match error {
+        pem::Error::MissingSectionEnd { end_marker } => anyhow!(
+            "section end {:?} missing",
+            String::from_utf8_lossy(&end_marker)
+        ),
+        pem::Error::IllegalSectionStart { line } => anyhow!(
+            "illegal section start: {:?}",
+            String::from_utf8_lossy(&line)
+        ),
+        pem::Error::Base64Decode(message) => anyhow!(message),
+        other => anyhow!("{other:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -509,5 +526,85 @@ mod tests {
         assert!(RumqttPublisher::new(&tcp).is_err());
         tcp.keep_alive_secs = u64::from(u16::MAX) + 1;
         assert!(RumqttPublisher::new(&tcp).is_err());
+    }
+
+    fn pem_section(label: &str, body: &str) -> String {
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    }
+
+    #[test]
+    fn loads_every_certificate_and_the_first_key_of_each_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bundle.pem");
+        for (label, body) in [
+            ("RSA PRIVATE KEY", "AQ=="),
+            ("PRIVATE KEY", "Ag=="),
+            ("EC PRIVATE KEY", "Aw=="),
+        ] {
+            let bundle = [
+                pem_section("CERTIFICATE", "AAEC"),
+                pem_section("UNKNOWN", "AAAA"),
+                pem_section(label, body),
+                pem_section("PRIVATE KEY", "/w=="),
+                pem_section("CERTIFICATE", "AwQF"),
+            ]
+            .concat();
+            for text in [bundle.replace('\n', "\r\n"), bundle] {
+                fs::write(&path, text).unwrap();
+                let certs = load_cert_chain(&path).unwrap();
+                assert_eq!(certs.len(), 2);
+                assert_eq!(certs[0].as_ref(), [0, 1, 2]);
+                assert_eq!(certs[1].as_ref(), [3, 4, 5]);
+                match (label, load_private_key(&path).unwrap()) {
+                    ("RSA PRIVATE KEY", PrivateKeyDer::Pkcs1(key)) => {
+                        assert_eq!(key.secret_pkcs1_der(), [1])
+                    }
+                    ("PRIVATE KEY", PrivateKeyDer::Pkcs8(key)) => {
+                        assert_eq!(key.secret_pkcs8_der(), [2])
+                    }
+                    ("EC PRIVATE KEY", PrivateKeyDer::Sec1(key)) => {
+                        assert_eq!(key.secret_sec1_der(), [3])
+                    }
+                    (label, _) => panic!("wrong key kind for {label}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pem_errors_stay_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bad.pem");
+        let shown = path.display();
+
+        fs::write(&path, pem_section("CERTIFICATE", "AAEC")).unwrap();
+        assert_eq!(
+            format!("{:#}", load_private_key(&path).unwrap_err()),
+            format!("no private key found in {shown}")
+        );
+        fs::write(&path, "not a pem").unwrap();
+        assert!(load_cert_chain(&path).unwrap().is_empty());
+
+        for (text, reason) in [
+            (
+                "-----BEGIN CERTIFICATE-----\nAAEC\n".to_string(),
+                r#"section end "CERTIFICATE" missing"#,
+            ),
+            (
+                "-----BEGIN CERTIFICATE--\n".to_string(),
+                r#"illegal section start: "-----BEGIN CERTIFICATE--\n""#,
+            ),
+            (pem_section("CERTIFICATE", "A"), "InvalidTrailingPadding"),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(
+                format!("{:#}", load_cert_chain(&path).unwrap_err()),
+                format!("failed to parse certificates from {shown}: {reason}")
+            );
+            assert_eq!(
+                format!("{:#}", load_private_key(&path).unwrap_err()),
+                format!("failed to parse private key from {shown}: {reason}")
+            );
+        }
     }
 }
