@@ -11,12 +11,13 @@ use crate::worker::{
     spawn_discovery, spawn_object_scan, spawn_poll_and_publish, spawn_republisher,
     spawn_scan_all_objects, RepublisherLifecycle, WorkerEvent,
 };
-use chrono::{DateTime, Local, Utc};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use iced::widget::{
     checkbox, column, container, pick_list, progress_bar, row, scrollable, text, Column,
 };
 use iced::{theme, window, Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
+#[cfg(not(windows))]
+use jiff::{tz::TimeZone, Timestamp};
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -306,6 +307,8 @@ impl PointEditor {
 
 impl BacnetRepublisher {
     pub fn run() -> iced::Result {
+        #[cfg(not(windows))]
+        std::sync::LazyLock::force(&LOCAL_ZONE);
         iced::application(Self::new, Self::update, Self::main_view)
             .title("NETIX BACnet Republisher")
             .subscription(Self::subscription)
@@ -2374,14 +2377,58 @@ fn initial_page() -> Page {
 }
 
 fn format_timestamp(timestamp_ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
-        .map(|timestamp| {
-            timestamp
-                .with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| timestamp_ms.to_string())
+    let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(timestamp_ms.div_euclid(1000)) else {
+        return timestamp_ms.to_string();
+    };
+    // Match the UTC year bounds accepted by chrono's DateTime::from_timestamp_millis.
+    if !(-262_143..=262_142).contains(&utc.year()) {
+        return timestamp_ms.to_string();
+    }
+    format_local_timestamp(utc.to_offset(local_offset(utc)))
+}
+
+fn format_local_timestamp(local: time::OffsetDateTime) -> String {
+    let year = local.year();
+    let year = match year {
+        0..=9999 => format!("{year:04}"),
+        _ => format!("{year:+05}"),
+    };
+    format!(
+        "{year}-{:02}-{:02} {:02}:{:02}:{:02}",
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
+}
+
+#[cfg(not(windows))]
+static LOCAL_ZONE: std::sync::LazyLock<TimeZone> = std::sync::LazyLock::new(|| {
+    TimeZone::try_system()
+        .or_else(|_| TimeZone::try_system_with_tz_env(None))
+        .unwrap_or(TimeZone::UTC)
+});
+
+#[cfg(not(windows))]
+fn local_offset(utc: time::OffsetDateTime) -> time::UtcOffset {
+    // Use the earliest historical offset before jiff's range. Future DST rules
+    // repeat on the 400-year Gregorian cycle.
+    let instant = Timestamp::from_second(utc.unix_timestamp()).unwrap_or_else(|_| {
+        if utc.year() < 0 {
+            return Timestamp::MIN;
+        }
+        let equivalent_year = 9200 + utc.year() % 400;
+        let equivalent = utc.replace_year(equivalent_year).expect("same calendar");
+        Timestamp::from_second(equivalent.unix_timestamp()).expect("year in jiff range")
+    });
+    time::UtcOffset::from_whole_seconds(LOCAL_ZONE.to_offset(instant).seconds())
+        .unwrap_or(time::UtcOffset::UTC)
+}
+
+#[cfg(windows)]
+fn local_offset(utc: time::OffsetDateTime) -> time::UtcOffset {
+    time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC)
 }
 
 fn compact_config_path(path: &Path) -> String {
@@ -2662,6 +2709,51 @@ mod tests {
         assert_eq!(app.config.points.len(), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn timestamps_match_windows_local_time_all_year() {
+        let now = crate::model::now_millis();
+        let samples: Vec<i64> = (0..12).map(|month| now + month * 30 * 86_400_000).collect();
+        let list = samples.iter().map(i64::to_string).collect::<Vec<_>>();
+        let script = format!(
+            "{} | ForEach-Object {{ [DateTimeOffset]::FromUnixTimeMilliseconds($_).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture) }}",
+            list.join(",")
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        let windows = String::from_utf8(output.stdout).unwrap();
+        let ours: Vec<String> = samples.into_iter().map(format_timestamp).collect();
+        println!("{}", ours.join("\n"));
+        assert_eq!(ours, windows.lines().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn timestamps_preserve_extended_years_and_negative_padding() {
+        for (year, expected) in [
+            (-262143, "-262143"),
+            (-9999, "-9999"),
+            (-101, "-0101"),
+            (-1, "-0001"),
+            (0, "0000"),
+            (9999, "9999"),
+            (10000, "+10000"),
+            (262142, "+262142"),
+        ] {
+            let utc = time::Date::from_calendar_date(year, time::Month::June, 15)
+                .unwrap()
+                .midnight()
+                .assume_utc();
+            assert_eq!(
+                format_local_timestamp(utc),
+                format!("{expected}-06-15 00:00:00")
+            );
+            assert!(format_timestamp(utc.unix_timestamp() * 1000).starts_with(expected));
+        }
+        assert_eq!(format_timestamp(i64::MIN), i64::MIN.to_string());
+    }
+
     #[test]
     fn compact_path_timestamp_and_initial_page_helpers() {
         assert_eq!(
@@ -2672,6 +2764,7 @@ mod tests {
 
         let valid = format_timestamp(1_705_276_800_000);
         assert!(valid.contains('-') && valid.contains(':'));
+        assert!(valid.starts_with("2024-01-1") && valid.len() == 19);
         assert_eq!(format_timestamp(i64::MAX), i64::MAX.to_string());
 
         let _guard = ENV_LOCK.lock().unwrap();
